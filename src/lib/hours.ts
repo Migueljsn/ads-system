@@ -24,10 +24,22 @@ const firstName = (n: string) => n.split(" ")[0];
 async function entries(fromMs: number, toMs: number) {
   const out: Entry[] = [];
   for (const t of await teams()) {
-    const r = await cu<{ data: Entry[] }>(`/team/${t.id}/time_entries?start_date=${fromMs}&end_date=${toMs}&include_task_tags=false`);
+    // sem "assignee" o ClickUp devolve só os registros do dono do token; pede os de todos os membros
+    const who = t.members.map((m) => m.user.id).join(",");
+    const r = await cu<{ data: Entry[] }>(`/team/${t.id}/time_entries?start_date=${fromMs}&end_date=${toMs}&include_task_tags=false&assignee=${who}`);
     out.push(...r.data);
   }
   return out;
+}
+
+/** tarefa ainda não sincronizada no banco: busca o responsável direto no ClickUp */
+async function liveTask(id: string): Promise<Task | null> {
+  try {
+    const t = await cu<{ id: string; name: string; url: string; assignees: { id: number; username: string | null; email: string }[] }>(`/task/${id}`);
+    return { id: t.id, name: t.name, url: t.url, area: null, client_id: null, assignees: t.assignees.map((a) => ({ id: a.id, name: a.username || a.email })), done: false, date_done: null, folder_name: null };
+  } catch {
+    return null;
+  }
 }
 
 export async function hoursReport(since: string, until: string) {
@@ -44,6 +56,7 @@ export async function hoursReport(since: string, until: string) {
   const taskIds = [...new Set(list.map((e) => e.task?.id).filter(Boolean))] as string[];
   const { data: tRows } = taskIds.length ? await db().from("team_tasks").select("id, name, url, area, client_id, assignees, done, date_done, folder_name").in("id", taskIds) : { data: [] };
   const tasks = new Map(((tRows ?? []) as Task[]).map((t) => [t.id, t]));
+  for (const t of await Promise.all(taskIds.filter((id) => !tasks.has(id)).map(liveTask))) if (t) tasks.set(t.id, t);
 
   type P = { nome: string; ms: number; registros: number; tarefas: Set<string>; porCliente: Record<string, number>; porDia: Record<string, number> };
   const people = new Map<string, P>();
