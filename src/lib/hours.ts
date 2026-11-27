@@ -6,7 +6,8 @@ import { db } from "./supabase/server";
  * Horas trabalhadas por pessoa, a partir dos registros de tempo do ClickUp.
  * O time usa uma conta compartilhada (Fonil Company) para economizar licenças: quem
  * aparece no registro de tempo é sempre essa conta. Por isso a hora vai para o
- * RESPONSÁVEL da tarefa (dividida igualmente se houver mais de um).
+ * RESPONSÁVEL da tarefa (dividida igualmente se houver mais de um). Registro feito na conta da
+ * própria pessoa fica com ela.
  */
 const API = "https://api.clickup.com/api/v2";
 async function cu<T>(path: string): Promise<T> {
@@ -14,7 +15,7 @@ async function cu<T>(path: string): Promise<T> {
   if (!res.ok) throw new Error(`ClickUp ${res.status}`);
   return res.json() as Promise<T>;
 }
-type Entry = { id: string; start: string; end: string | null; duration: string; task: { id: string; name: string } | null; user: { username: string | null } };
+type Entry = { id: string; start: string; end: string | null; duration: string; task: { id: string; name: string } | null; user: { id: number; username: string | null } };
 type Task = { id: string; name: string; url: string; area: string | null; client_id: string | null; assignees: { id: number; name: string }[]; done: boolean; date_done: string | null; folder_name: string | null };
 
 const H = (ms: number) => Math.round((ms / 3_600_000) * 100) / 100;
@@ -45,12 +46,14 @@ async function liveTask(id: string): Promise<Task | null> {
 export async function hoursReport(since: string, until: string) {
   const from = Date.parse(`${since}T00:00:00-03:00`), to = Date.parse(`${until}T23:59:59-03:00`);
   // janela maior para saber se as tarefas concluídas no período têm tempo (o tempo pode ter sido lançado antes)
-  const [list, wide, { data: clients }, { data: doneRows }] = await Promise.all([
+  const [list, wide, { data: clients }, { data: doneRows }, shared] = await Promise.all([
     entries(from, to),
     entries(from - 60 * 86400_000, to),
     db().from("clients").select("id, name"),
     db().from("team_tasks").select("id, name, url, area, client_id, assignees, done, date_done, folder_name").eq("done", true)
       .gte("date_done", new Date(from).toISOString()).lte("date_done", new Date(to).toISOString()).limit(5000),
+    // conta compartilhada = dona do token (Fonil Company)
+    cu<{ user: { id: number } }>("/user").then((r) => r.user.id).catch(() => null),
   ]);
   const cname = new Map((clients ?? []).map((c) => [c.id as string, c.name as string]));
   const taskIds = [...new Set(list.map((e) => e.task?.id).filter(Boolean))] as string[];
@@ -76,7 +79,9 @@ export async function hoursReport(since: string, until: string) {
     const t = e.task ? tasks.get(e.task.id) : undefined;
     const seen = new Set<string>();
     const resp = (t?.assignees ?? []).filter((a) => !seen.has(pkey(a.name)) && !!seen.add(pkey(a.name))).map((a) => a.name);
-    const owners = resp.length ? resp : ["Sem responsável"];
+    // lançado na conta da própria pessoa → é dela; lançado na conta compartilhada → vai para o responsável da tarefa
+    const own = e.user?.id && e.user.id !== shared && e.user.username ? [e.user.username] : null;
+    const owners = own ?? (resp.length ? resp : ["Sem responsável"]);
     const share = dur / owners.length;
     const client = t?.client_id ? cname.get(t.client_id) ?? "?" : t ? "Interno (Fonil)" : "Sem tarefa";
     const day = new Date(Number(e.start) - 3 * 3600_000).toISOString().slice(0, 10);
